@@ -103,7 +103,11 @@ def cortar_previa(completa, previa, duracao=30):
 def _ficha(pedido):
     # atendente manda a ficha em ai.response -> campo letra (pode vir com markdown)
     texto = str(pedido.get("letra") or "")
-    print("pedido recebido chaves", list(pedido.keys()), "letra_inicio", texto[:300].replace("\n", " | "), flush=True)
+    print("pedido recebido chaves", list(pedido.keys()), "letra_inicio", texto[:300].replace("\n", " | "),
+          "flow_variables", json.dumps(pedido.get("flow_variables"))[:800],
+          "contact", json.dumps(pedido.get("contact"))[:400], flush=True)
+    if not texto.strip():
+        raise RuntimeError("letra vazia: ai.response nao veio, geracao cancelada")
     m = re.search(r"(?is)LETRA\s*:\s*(.+)$", texto)
     if m:
         cabeca = texto[:m.start()]
@@ -113,12 +117,7 @@ def _ficha(pedido):
             if mm:
                 pedido[chave] = mm.group(1).strip().strip("*")
     if not pedido.get("estilo"):
-        # mini-fluxo pode disparar antes da ficha: procura estilo conhecido no texto
-        baixo = texto.lower()
-        for nome in ("sertanejo", "arrocha", "pagode", "samba", "gospel", "forró", "forro",
-                     "piseiro", "funk", "rap", "pop", "rock", "mpb", "axé", "axe", "brega"):
-            if nome in baixo:
-                pedido["estilo"] = nome; break
+        raise RuntimeError("ficha sem ESTILO/LETRA, geracao cancelada: " + texto[:200])
     voz = str(pedido.get("voz", "")).lower() or texto.lower()
     if "dueto" in voz:
         pedido["estilo"] = str(pedido.get("estilo", "pop")) + ", dueto masculino e feminino, male and female duet vocals"
