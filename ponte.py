@@ -58,10 +58,12 @@ def entregar_previa(pedido, pid, previa_url):
         print("sem telefone, prévia não disparada", pid, flush=True); return
     if len(tel) <= 11: tel = "55" + tel
     iid, fid = descobrir_ids(pedido.get("conexao", "959275807"))
-    resp = zap("POST", f"/v1/flows/{fid}/trigger",
-               {"phone": tel, "instance_id": iid,
-                "variables": {"previa_url": previa_url, "pedido_id": pid}})
-    print("entrega disparada", pid, tel, json.dumps(resp)[:300], flush=True)
+    # entrega como ÁUDIO de verdade pelo MCP (sem link, sem bloco de imagem)
+    resp = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
+        "phone": tel, "channel_id": iid, "type": "audio",
+        "media_url": previa_url,
+        "text": "Sua prévia chegou! 🎶 Ouça os 30 segundos da sua música:"}})
+    print("entrega audio mcp", pid, tel, json.dumps(resp)[:500], flush=True)
 
 MCP_URL = "https://webhook.zapdata.co/functions/v1/mcp"
 _mcp_id = [0]
