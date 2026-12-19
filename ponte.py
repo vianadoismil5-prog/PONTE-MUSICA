@@ -4,7 +4,7 @@ Uso teste: python3 ponte.py simular  (gera com letra de exemplo)
 Servidor:  python3 ponte.py servir [porta]  POST /pedido {telefone,titulo,estilo,letra,voz}
            GET /previa/<id>.mp3  GET /completa/<id>.mp3 (só após POST /pago/<id>)
 """
-import json, os, subprocess, sys, time, urllib.request, uuid
+import json, os, subprocess, sys, threading, time, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kie_music import generate, status
@@ -21,8 +21,8 @@ def cortar_previa(completa, previa, inicio=30, duracao=30):
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(inicio), "-t", str(duracao),
                     "-i", completa, "-codec:a", "libmp3lame", "-q:a", "4", previa], check=True)
 
-def processar(pedido):
-    pid = uuid.uuid4().hex[:12]
+def processar(pedido, pid=None):
+    pid = pid or uuid.uuid4().hex[:12]
     pasta = os.path.join(PEDIDOS, pid); os.makedirs(pasta)
     with open(os.path.join(pasta, "pedido.json"), "w") as f:
         json.dump({**pedido, "id": pid, "estado": "gerando"}, f, ensure_ascii=False)
@@ -65,10 +65,15 @@ class Handler(BaseHTTPRequestHandler):
                 # ZapData: variáveis podem vir em "variables"
                 v = pedido.get("variables") or {}
                 pedido = {**v, **{k: val for k, val in pedido.items() if k != "variables"}}
-                r = processar(pedido)
-                base = f"http://{self.headers.get('Host')}"
-                self._json(200, {"id": r["id"], "estado": r["estado"],
-                                 "previa_url": f"{base}/previa/{r['id']}.mp3"})
+                pid = uuid.uuid4().hex[:12]
+                def fundo():
+                    try: processar(pedido, pid)
+                    except Exception as e: print("erro pedido", pid, e, flush=True)
+                threading.Thread(target=fundo, daemon=True).start()
+                base = f"https://{self.headers.get('Host')}"
+                self._json(200, {"id": pid, "estado": "gerando",
+                                 "previa_url": f"{base}/previa/{pid}.mp3",
+                                 "completa_url": f"{base}/completa/{pid}.mp3"})
             except Exception as e:
                 self._json(500, {"erro": str(e)})
         elif self.path.startswith("/pago/"):
@@ -77,7 +82,7 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.exists(arq): return self._json(404, {"erro": "pedido não encontrado"})
             d = json.load(open(arq)); d["estado"] = "pago"
             json.dump(d, open(arq, "w"), ensure_ascii=False)
-            base = f"http://{self.headers.get('Host')}"
+            base = f"https://{self.headers.get('Host')}"
             self._json(200, {"id": pid, "estado": "pago", "completa_url": f"{base}/completa/{pid}.mp3"})
         else:
             self._json(404, {"erro": "rota desconhecida"})
