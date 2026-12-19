@@ -156,6 +156,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(404, {"erro": "rota desconhecida"})
     def do_GET(self):
+        if self.path.startswith("/execucoes"):
+            try:
+                return self._json(200, zap("GET", "/v1/executions?limit=5"))
+            except Exception as e:
+                return self._json(500, {"erro": str(e)})
         partes = self.path.strip("/").split("/")
         if len(partes) == 2 and partes[0] in ("previa", "completa"):
             pid = partes[1].replace(".mp3", "")
