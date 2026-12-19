@@ -38,10 +38,15 @@ def descobrir_ids(numero_conexao="959275807", nome_fluxo="ENTREGAR PREVIA"):
     fluxos = _lista(zap("GET", "/v1/flows"))
     print("instancias:", json.dumps(inst)[:800], flush=True)
     print("fluxos:", json.dumps(fluxos)[:800], flush=True)
+    # telefone vem mascarado (5521****5807): casa pelo final ou pelo nome
     iid = next((str(i.get("id")) for i in inst
-                if numero_conexao in "".join(c for c in json.dumps(i) if c.isdigit())), None)
-    fid = next((str(f.get("id")) for f in fluxos
-                if nome_fluxo.lower() in str(f.get("name", "")).lower()), None)
+                if str(i.get("phone", "")).endswith(numero_conexao[-4:])
+                or str(i.get("name", "")).lower() == "music studio"), None)
+    fluxo = next((f for f in fluxos
+                  if nome_fluxo.lower() in str(f.get("name", "")).lower()), None)
+    fid = str(fluxo.get("id")) if fluxo else None
+    if not iid and fluxo and fluxo.get("instance_ids"):
+        iid = str(fluxo["instance_ids"][0])
     if not iid or not fid:
         raise RuntimeError(f"ids não encontrados instancia={iid} fluxo={fid}")
     _cache["ids"] = (iid, fid)
