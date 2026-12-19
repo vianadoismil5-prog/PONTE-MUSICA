@@ -4,7 +4,7 @@ Uso teste: python3 ponte.py simular  (gera com letra de exemplo)
 Servidor:  python3 ponte.py servir [porta]  POST /pedido {telefone,titulo,estilo,letra,voz}
            GET /previa/<id>.mp3  GET /completa/<id>.mp3 (só após POST /pago/<id>)
 """
-import json, os, subprocess, sys, threading, time, urllib.request, uuid
+import json, os, re, subprocess, sys, threading, time, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kie_music import generate, status
@@ -101,29 +101,33 @@ def cortar_previa(completa, previa, duracao=30):
                     "-i", completa, "-codec:a", "libmp3lame", "-q:a", "4", previa], check=True)
 
 def _ficha(pedido):
-    # atendente manda a ficha em ai.response -> campo letra:
-    # PACOTE:/VALOR:/ESTILO:/VOZ:/LETRA: ...
+    # atendente manda a ficha em ai.response -> campo letra (pode vir com markdown)
     texto = str(pedido.get("letra") or "")
-    if "LETRA:" not in texto.upper():
-        return pedido
-    cabeca, _, letra = texto.partition("LETRA:")
-    if not letra:
-        cabeca, _, letra = texto.partition("Letra:")
-    for linha in cabeca.splitlines():
-        if ":" not in linha: continue
-        chave, valor = linha.split(":", 1)
-        chave = chave.strip().lower(); valor = valor.strip()
-        if chave in ("pacote", "valor", "estilo", "voz") and valor:
-            pedido[chave] = valor
-    pedido["letra"] = letra.strip()
-    voz = str(pedido.get("voz", "")).lower()
+    print("pedido recebido chaves", list(pedido.keys()), "letra_inicio", texto[:300].replace("\n", " | "), flush=True)
+    m = re.search(r"(?is)LETRA\s*:\s*(.+)$", texto)
+    if m:
+        cabeca = texto[:m.start()]
+        pedido["letra"] = m.group(1).strip().strip("*")
+        for chave in ("pacote", "valor", "estilo", "voz"):
+            mm = re.search(r"(?im)^[\s*#>-]*" + chave + r"\s*:\s*(.+)$", cabeca)
+            if mm:
+                pedido[chave] = mm.group(1).strip().strip("*")
+    if not pedido.get("estilo"):
+        # mini-fluxo pode disparar antes da ficha: procura estilo conhecido no texto
+        baixo = texto.lower()
+        for nome in ("sertanejo", "arrocha", "pagode", "samba", "gospel", "forró", "forro",
+                     "piseiro", "funk", "rap", "pop", "rock", "mpb", "axé", "axe", "brega"):
+            if nome in baixo:
+                pedido["estilo"] = nome; break
+    voz = str(pedido.get("voz", "")).lower() or texto.lower()
     if "dueto" in voz:
-        pedido["estilo"] = str(pedido.get("estilo", "")) + ", dueto masculino e feminino, male and female duet vocals"
+        pedido["estilo"] = str(pedido.get("estilo", "pop")) + ", dueto masculino e feminino, male and female duet vocals"
         pedido["voz"] = "m"
     elif "femin" in voz:
         pedido["voz"] = "f"
-    elif "mascul" in voz:
+    else:
         pedido["voz"] = "m"
+    pedido.setdefault("estilo", "pop brasileiro")
     return pedido
 
 def processar(pedido, pid=None):
