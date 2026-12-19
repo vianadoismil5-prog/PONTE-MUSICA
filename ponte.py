@@ -13,11 +13,64 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 PEDIDOS = os.path.join(ROOT, "pedidos")
 os.makedirs(PEDIDOS, exist_ok=True)
 
+ZAP_BASE = "https://webhook.zapdata.co/functions/v1/public-api"
+_cache = {}
+
+def zap(metodo, rota, corpo=None):
+    chave = os.environ.get("ZAPDATA_API_KEY", "").strip()
+    if not chave:
+        raise RuntimeError("ZAPDATA_API_KEY não configurada no Render")
+    req = urllib.request.Request(ZAP_BASE + rota, method=metodo,
+        data=json.dumps(corpo).encode() if corpo is not None else None,
+        headers={"Authorization": f"Bearer {chave}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read() or b"{}")
+
+def _lista(resp):
+    if isinstance(resp, list): return resp
+    for k in ("data", "instances", "flows", "items", "results"):
+        if isinstance(resp.get(k), list): return resp[k]
+    return []
+
+def descobrir_ids(numero_conexao="959275807", nome_fluxo="ENTREGAR PREVIA"):
+    if "ids" in _cache: return _cache["ids"]
+    inst = _lista(zap("GET", "/v1/instances"))
+    fluxos = _lista(zap("GET", "/v1/flows"))
+    print("instancias:", json.dumps(inst)[:800], flush=True)
+    print("fluxos:", json.dumps(fluxos)[:800], flush=True)
+    iid = next((str(i.get("id")) for i in inst
+                if numero_conexao in "".join(c for c in json.dumps(i) if c.isdigit())), None)
+    fid = next((str(f.get("id")) for f in fluxos
+                if nome_fluxo.lower() in str(f.get("name", "")).lower()), None)
+    if not iid or not fid:
+        raise RuntimeError(f"ids não encontrados instancia={iid} fluxo={fid}")
+    _cache["ids"] = (iid, fid)
+    return iid, fid
+
+def entregar_previa(pedido, pid, previa_url):
+    tel = "".join(c for c in str(pedido.get("telefone") or pedido.get("phone") or "") if c.isdigit())
+    if not tel:
+        print("sem telefone, prévia não disparada", pid, flush=True); return
+    if len(tel) <= 11: tel = "55" + tel
+    iid, fid = descobrir_ids(pedido.get("conexao", "959275807"))
+    resp = zap("POST", f"/v1/flows/{fid}/trigger",
+               {"phone": tel, "instance_id": iid,
+                "variables": {"previa_url": previa_url, "pedido_id": pid}})
+    print("entrega disparada", pid, tel, json.dumps(resp)[:300], flush=True)
+
 def baixar(url, destino):
     with urllib.request.urlopen(url, timeout=120) as r, open(destino, "wb") as f:
         f.write(r.read())
 
-def cortar_previa(completa, previa, inicio=30, duracao=30):
+def cortar_previa(completa, previa, duracao=30):
+    try:
+        total = float(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", completa]).decode().strip())
+    except Exception:
+        total = 120
+    # refrão ~30% da música, sem passar do fim: garante voz cantando no corte
+    inicio = max(0, min(total * 0.3, total - duracao))
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(inicio), "-t", str(duracao),
                     "-i", completa, "-codec:a", "libmp3lame", "-q:a", "4", previa], check=True)
 
@@ -49,6 +102,11 @@ def processar(pedido, pid=None):
               "duracao": tracks[0].get("duration"), "previa": previa, "completa": completa}
     with open(os.path.join(pasta, "pedido.json"), "w") as f:
         json.dump({**pedido, **estado}, f, ensure_ascii=False)
+    base = pedido.get("base_url") or "https://ponte-musica.onrender.com"
+    try:
+        entregar_previa(pedido, pid, f"{base}/previa/{pid}.mp3")
+    except Exception as e:
+        print("erro entrega", pid, e, flush=True)
     return estado
 
 class Handler(BaseHTTPRequestHandler):
@@ -65,6 +123,12 @@ class Handler(BaseHTTPRequestHandler):
                 # ZapData: variáveis podem vir em "variables"
                 v = pedido.get("variables") or {}
                 pedido = {**v, **{k: val for k, val in pedido.items() if k != "variables"}}
+                # telefone do lead pode vir aninhado (lead/contact) ou solto
+                for fonte in (pedido, pedido.get("lead") or {}, pedido.get("contact") or {}):
+                    for campo in ("telefone", "phone", "numero", "whatsapp", "telefone_br"):
+                        if fonte.get(campo):
+                            pedido.setdefault("telefone", fonte[campo]); break
+                pedido["base_url"] = f"https://{self.headers.get('Host')}"
                 pid = uuid.uuid4().hex[:12]
                 def fundo():
                     try: processar(pedido, pid)
