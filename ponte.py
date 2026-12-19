@@ -100,7 +100,34 @@ def cortar_previa(completa, previa, duracao=30):
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(inicio), "-t", str(duracao),
                     "-i", completa, "-codec:a", "libmp3lame", "-q:a", "4", previa], check=True)
 
+def _ficha(pedido):
+    # atendente manda a ficha em ai.response -> campo letra:
+    # PACOTE:/VALOR:/ESTILO:/VOZ:/LETRA: ...
+    texto = str(pedido.get("letra") or "")
+    if "LETRA:" not in texto.upper():
+        return pedido
+    cabeca, _, letra = texto.partition("LETRA:")
+    if not letra:
+        cabeca, _, letra = texto.partition("Letra:")
+    for linha in cabeca.splitlines():
+        if ":" not in linha: continue
+        chave, valor = linha.split(":", 1)
+        chave = chave.strip().lower(); valor = valor.strip()
+        if chave in ("pacote", "valor", "estilo", "voz") and valor:
+            pedido[chave] = valor
+    pedido["letra"] = letra.strip()
+    voz = str(pedido.get("voz", "")).lower()
+    if "dueto" in voz:
+        pedido["estilo"] = str(pedido.get("estilo", "")) + ", dueto masculino e feminino, male and female duet vocals"
+        pedido["voz"] = "m"
+    elif "femin" in voz:
+        pedido["voz"] = "f"
+    elif "mascul" in voz:
+        pedido["voz"] = "m"
+    return pedido
+
 def processar(pedido, pid=None):
+    pedido = _ficha(pedido)
     pid = pid or uuid.uuid4().hex[:12]
     pasta = os.path.join(PEDIDOS, pid); os.makedirs(pasta)
     with open(os.path.join(pasta, "pedido.json"), "w") as f:
