@@ -63,6 +63,25 @@ def entregar_previa(pedido, pid, previa_url):
                 "variables": {"previa_url": previa_url, "pedido_id": pid}})
     print("entrega disparada", pid, tel, json.dumps(resp)[:300], flush=True)
 
+MCP_URL = "https://webhook.zapdata.co/functions/v1/mcp"
+_mcp_id = [0]
+def mcp(metodo, params=None):
+    token = os.environ.get("ZAPDATA_MCP_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("ZAPDATA_MCP_TOKEN não configurado no Render")
+    _mcp_id[0] += 1
+    corpo = {"jsonrpc": "2.0", "id": _mcp_id[0], "method": metodo, "params": params or {}}
+    req = urllib.request.Request(MCP_URL, method="POST", data=json.dumps(corpo).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                 "Accept": "application/json, text/event-stream"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        texto = r.read().decode()
+    # pode vir como SSE (data: {...}) ou JSON puro
+    for linha in texto.splitlines():
+        if linha.startswith("data:"):
+            return json.loads(linha[5:].strip())
+    return json.loads(texto or "{}")
+
 def baixar(url, destino):
     with urllib.request.urlopen(url, timeout=120) as r, open(destino, "wb") as f:
         f.write(r.read())
@@ -156,6 +175,14 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json(404, {"erro": "rota desconhecida"})
     def do_GET(self):
+        if self.path.startswith("/mcp-tools"):
+            try:
+                ini = mcp("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                         "clientInfo": {"name": "ponte-musica", "version": "1.0"}})
+                tools = mcp("tools/list")
+                return self._json(200, {"initialize": ini, "tools": tools})
+            except Exception as e:
+                return self._json(500, {"erro": str(e)})
         if self.path.startswith("/execucoes"):
             try:
                 return self._json(200, zap("GET", "/v1/executions?limit=5"))
