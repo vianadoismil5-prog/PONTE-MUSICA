@@ -107,7 +107,10 @@ def processar(pedido, pid=None):
         json.dump({**pedido, "id": pid, "estado": "gerando"}, f, ensure_ascii=False)
     resp = generate(pedido.get("titulo", "Música Personalizada"), pedido["estilo"],
                     pedido["letra"], pedido.get("voz", "m"))
-    task = resp["data"]["taskId"]
+    print("kie generate", pid, json.dumps(resp)[:500], flush=True)
+    task = (resp.get("data") or {}).get("taskId")
+    if not task:
+        raise RuntimeError(f"Kie recusou: {resp.get('msg') or resp}")
     for _ in range(60):
         s = status(task); data = s.get("data") or {}
         if data.get("state") == "success":
@@ -164,6 +167,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, {"id": pid, "estado": "gerando",
                                  "previa_url": f"{base}/previa/{pid}.mp3",
                                  "completa_url": f"{base}/completa/{pid}.mp3"})
+            except Exception as e:
+                self._json(500, {"erro": str(e)})
+        elif self.path == "/teste-audio":
+            try:
+                d = json.loads(raw)
+                tel = "".join(c for c in str(d.get("telefone", "")) if c.isdigit())
+                if len(tel) <= 11: tel = "55" + tel
+                iid, _ = descobrir_ids(d.get("conexao", "959275807"))
+                resp = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
+                    "phone": tel, "channel_id": iid, "type": "audio",
+                    "media_url": d["url"],
+                    "text": "Sua prévia chegou! 🎶 Ouça os 30 segundos da sua música:"}})
+                print("teste audio mcp", tel, json.dumps(resp)[:500], flush=True)
+                self._json(200, resp)
             except Exception as e:
                 self._json(500, {"erro": str(e)})
         elif self.path.startswith("/pago/"):
