@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Ponte ZapData -> Kie.ai -> prévia 30s (refrão) / completa após Pix.
-Uso teste: python3 ponte.py simular  (gera com letra de exemplo)
-Servidor:  python3 ponte.py servir [porta]  POST /pedido {telefone,titulo,estilo,letra,voz}
-           GET /previa/<id>.mp3  GET /completa/<id>.mp3 (só após POST /pago/<id>)
+Versão 19/12: aceita o mini-fluxo "GERAR PREVIA" -> fluxo extrator -> Webhook.
+Toda chamada que chega é registrada no log do Render ("WEBHOOK RECEBIDO"),
+mesmo se vier incompleta, para separar problema da ZapData de problema da ponte.
+Servidor: python3 ponte.py servir  -> POST /pedido {telefone, conexao, letra}
 """
-import json, os, re, subprocess, sys, threading, time, urllib.request, uuid
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib, json, os, re, subprocess, sys, threading, time, urllib.parse, urllib.request, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kie_music import generate, status
 
@@ -15,6 +16,8 @@ os.makedirs(PEDIDOS, exist_ok=True)
 
 ZAP_BASE = "https://webhook.zapdata.co/functions/v1/public-api"
 _cache = {}
+_recentes = {}
+_lock = threading.Lock()
 
 def zap(metodo, rota, corpo=None):
     chave = os.environ.get("ZAPDATA_API_KEY", "").strip()
@@ -38,9 +41,8 @@ def descobrir_ids(numero_conexao="959275807", nome_fluxo="ENTREGAR PREVIA"):
     fluxos = _lista(zap("GET", "/v1/flows"))
     print("instancias:", json.dumps(inst)[:800], flush=True)
     print("fluxos:", json.dumps(fluxos)[:800], flush=True)
-    # telefone vem mascarado (5521****5807): casa pelo final ou pelo nome
     iid = next((str(i.get("id")) for i in inst
-                if str(i.get("phone", "")).endswith(numero_conexao[-4:])
+                if str(i.get("phone", "")).endswith(str(numero_conexao)[-4:])
                 or str(i.get("name", "")).lower() == "music studio"), None)
     fluxo = next((f for f in fluxos
                   if nome_fluxo.lower() in str(f.get("name", "")).lower()), None)
@@ -51,19 +53,6 @@ def descobrir_ids(numero_conexao="959275807", nome_fluxo="ENTREGAR PREVIA"):
         raise RuntimeError(f"ids não encontrados instancia={iid} fluxo={fid}")
     _cache["ids"] = (iid, fid)
     return iid, fid
-
-def entregar_previa(pedido, pid, previa_url):
-    tel = "".join(c for c in str(pedido.get("telefone") or pedido.get("phone") or "") if c.isdigit())
-    if not tel:
-        print("sem telefone, prévia não disparada", pid, flush=True); return
-    if len(tel) <= 11: tel = "55" + tel
-    iid, fid = descobrir_ids(pedido.get("conexao", "959275807"))
-    # entrega como ÁUDIO de verdade pelo MCP (sem link, sem bloco de imagem)
-    resp = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
-        "phone": tel, "channel_id": iid, "type": "audio",
-        "media_url": previa_url,
-        "text": "Sua prévia chegou! 🎶 Ouça os 30 segundos da sua música:"}})
-    print("entrega audio mcp", pid, tel, json.dumps(resp)[:500], flush=True)
 
 MCP_URL = "https://webhook.zapdata.co/functions/v1/mcp"
 _mcp_id = [0]
@@ -78,11 +67,56 @@ def mcp(metodo, params=None):
                  "Accept": "application/json, text/event-stream"})
     with urllib.request.urlopen(req, timeout=60) as r:
         texto = r.read().decode()
-    # pode vir como SSE (data: {...}) ou JSON puro
     for linha in texto.splitlines():
         if linha.startswith("data:"):
             return json.loads(linha[5:].strip())
     return json.loads(texto or "{}")
+
+def entregar_previa(pedido, pid, previa_url):
+    tel = "".join(c for c in str(pedido.get("telefone") or pedido.get("phone") or "") if c.isdigit())
+    if not tel:
+        print("sem telefone, prévia não disparada", pid, flush=True); return
+    if len(tel) <= 11: tel = "55" + tel
+    iid, fid = descobrir_ids(pedido.get("conexao", "959275807"))
+    resp = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
+        "phone": tel, "channel_id": iid, "type": "audio",
+        "media_url": previa_url,
+        "text": "Sua prévia chegou! 🎶 Ouça os 30 segundos da sua música:"}})
+    print("entrega audio mcp", pid, tel, json.dumps(resp)[:500], flush=True)
+
+TESTE_FONE = "5521991100497"
+
+def _texto_mcp(resp):
+    try:
+        partes = resp["result"]["content"]
+        return "\n".join(p.get("text", "") for p in partes if isinstance(p, dict))
+    except Exception:
+        return json.dumps(resp, ensure_ascii=False)
+
+def teste_leitura():
+    """Teste SOMENTE LEITURA (20/12): a ponte consegue achar o contato pelo
+    telefone e ler a conversa dele via MCP? Fone fixo de teste, sem parametros."""
+    saida = {"fone_teste": TESTE_FONE}
+    r1 = mcp("tools/call", {"name": "zapdata_crm_contacts",
+                            "arguments": {"search": TESTE_FONE, "limit": 5}})
+    t1 = _texto_mcp(r1)
+    saida["crm_resposta"] = t1[:1200]
+    m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", t1)
+    if not m:
+        saida["veredito"] = "contato NAO encontrado pela busca"
+        return saida
+    cid = m.group(0)
+    saida["contact_id"] = cid
+    r2 = mcp("tools/call", {"name": "zapdata_conversation_get",
+                            "arguments": {"contact_id": cid, "limit": 50}})
+    t2 = _texto_mcp(r2)
+    up = t2.upper()
+    saida["conversa_caracteres"] = len(t2)
+    saida["conversa_resposta"] = t2[:2500]
+    saida["tem_ficha"] = ("PACOTE" in up and "ESTILO" in up)
+    saida["tem_letra"] = ("[INTRO]" in up or "[VERSO]" in up or "[REFR" in up)
+    saida["veredito"] = "leu a conversa do contato"
+    return saida
 
 def baixar(url, destino):
     with urllib.request.urlopen(url, timeout=120) as r, open(destino, "wb") as f:
@@ -95,29 +129,99 @@ def cortar_previa(completa, previa, duracao=30):
              "-of", "csv=p=0", completa]).decode().strip())
     except Exception:
         total = 120
-    # refrão ~30% da música, sem passar do fim: garante voz cantando no corte
     inicio = max(0, min(total * 0.3, total - duracao))
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(inicio), "-t", str(duracao),
                     "-i", completa, "-codec:a", "libmp3lame", "-q:a", "4", previa], check=True)
 
+# ---------- leitura flexível do que a ZapData manda ----------
+def _textos(obj, out=None):
+    out = [] if out is None else out
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values(): _textos(v, out)
+    elif isinstance(obj, list):
+        for v in obj: _textos(v, out)
+    return out
+
+def _achar_chave(obj, nomes):
+    """Procura telefone/ficha em qualquer nível do JSON recebido."""
+    achados = []
+    def anda(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if str(k).lower().replace("-", "_") in nomes and v not in (None, ""):
+                    achados.append(v)
+                anda(v)
+        elif isinstance(o, list):
+            for v in o: anda(v)
+    anda(obj)
+    return achados
+
+def normalizar(dados, query=None):
+    pedido = {}
+    if query:
+        pedido.update({k: v[0] if isinstance(v, list) and v else v for k, v in query.items()})
+    if isinstance(dados, dict):
+        pedido.update(dados)
+        # recipientes comuns da ZapData: variables / flow_variables / data / payload
+        for caixa in ("variables", "flow_variables", "data", "payload", "body"):
+            inner = dados.get(caixa)
+            if isinstance(inner, dict):
+                for k, v in inner.items():
+                    pedido.setdefault(k, v)
+        for caixa in ("lead", "contact", "contato", "cliente"):
+            inner = dados.get(caixa)
+            if isinstance(inner, dict):
+                for campo in ("telefone", "phone", "numero", "whatsapp", "telefone_br", "name", "nome"):
+                    if inner.get(campo):
+                        pedido.setdefault(campo, inner[campo])
+        ai = dados.get("ai")
+        if isinstance(ai, dict) and ai.get("response"):
+            pedido.setdefault("letra", ai["response"])
+        elif isinstance(ai, str):
+            pedido.setdefault("letra", ai)
+    # telefone pode estar aninhado em qualquer lugar
+    if not any(pedido.get(c) for c in ("telefone", "phone", "numero", "whatsapp")):
+        for cand in _achar_chave(dados, {"telefone", "phone", "numero", "whatsapp", "telefone_br", "phone_number"}):
+            if str(cand).strip():
+                pedido["telefone"] = cand; break
+    # a ficha (PACOTE:/LETRA:) pode vir em qualquer campo de texto
+    letra_atual = str(pedido.get("letra") or "")
+    if "PACOTE" not in letra_atual.upper() or "LETRA" not in letra_atual.upper():
+        for cand in _textos(dados):
+            up = cand.upper()
+            if "PACOTE" in up and "LETRA" in up and len(cand) > len(letra_atual):
+                pedido["letra"] = cand; break
+    if not pedido.get("letra"):
+        for cand in _achar_chave(dados, {"ai_response", "response", "resposta", "ficha", "lyrics", "letra"}):
+            if str(cand).strip():
+                pedido["letra"] = cand; break
+    return pedido
+
+def _campo(texto, nome):
+    m = re.search(r"(?i)(?:^|[\n\r|;•·>*-])\s*" + nome + r"\s*:\s*([^\n\r|;]+)", texto)
+    return m.group(1).strip().strip("*").strip() if m else None
+
 def _ficha(pedido):
-    # atendente manda a ficha em ai.response -> campo letra (pode vir com markdown)
-    texto = str(pedido.get("letra") or "")
-    print("pedido recebido chaves", list(pedido.keys()), "letra_inicio", texto[:300].replace("\n", " | "),
+    texto = str(pedido.get("letra") or "").replace("```", "").strip()
+    print("pedido recebido chaves", list(pedido.keys()),
+          "letra_inicio", texto[:300].replace("\n", " | "),
           "flow_variables", json.dumps(pedido.get("flow_variables"))[:800],
           "contact", json.dumps(pedido.get("contact"))[:400], flush=True)
-    if not texto.strip():
+    if not texto:
         raise RuntimeError("letra vazia: ai.response nao veio, geracao cancelada")
     m = re.search(r"(?is)LETRA\s*:\s*(.+)$", texto)
     if m:
         cabeca = texto[:m.start()]
-        pedido["letra"] = m.group(1).strip().strip("*")
         for chave in ("pacote", "valor", "estilo", "voz"):
-            mm = re.search(r"(?im)^[\s*#>-]*" + chave + r"\s*:\s*(.+)$", cabeca)
-            if mm:
-                pedido[chave] = mm.group(1).strip().strip("*")
+            val = _campo(cabeca, chave)
+            if val: pedido[chave] = val
+        pedido["letra"] = m.group(1).strip().strip("*")
     if not pedido.get("estilo"):
-        raise RuntimeError("ficha sem ESTILO/LETRA, geracao cancelada: " + texto[:200])
+        raise RuntimeError("ficha sem ESTILO, geracao cancelada: " + texto[:200])
+    if not pedido.get("letra"):
+        raise RuntimeError("ficha sem LETRA, geracao cancelada")
     voz = str(pedido.get("voz", "")).lower() or texto.lower()
     if "dueto" in voz:
         pedido["estilo"] = str(pedido.get("estilo", "pop")) + ", dueto masculino e feminino, male and female duet vocals"
@@ -126,13 +230,12 @@ def _ficha(pedido):
         pedido["voz"] = "f"
     else:
         pedido["voz"] = "m"
-    pedido.setdefault("estilo", "pop brasileiro")
     return pedido
 
 def processar(pedido, pid=None):
     pedido = _ficha(pedido)
     pid = pid or uuid.uuid4().hex[:12]
-    pasta = os.path.join(PEDIDOS, pid); os.makedirs(pasta)
+    pasta = os.path.join(PEDIDOS, pid); os.makedirs(pasta, exist_ok=True)
     with open(os.path.join(pasta, "pedido.json"), "w") as f:
         json.dump({**pedido, "id": pid, "estado": "gerando"}, f, ensure_ascii=False)
     resp = generate(pedido.get("titulo", "Música Personalizada"), pedido["estilo"],
@@ -141,6 +244,7 @@ def processar(pedido, pid=None):
     task = (resp.get("data") or {}).get("taskId")
     if not task:
         raise RuntimeError(f"Kie recusou: {resp.get('msg') or resp}")
+    tracks = []
     for _ in range(60):
         s = status(task); data = s.get("data") or {}
         if data.get("state") == "success":
@@ -151,10 +255,13 @@ def processar(pedido, pid=None):
         time.sleep(5)
     else:
         raise TimeoutError("Kie não concluiu em 5 min")
+    if not tracks:
+        raise RuntimeError("Kie concluiu sem faixas")
     completa = os.path.join(pasta, "completa.mp3")
-    baixar(tracks[0]["audio_url"], completa)
+    baixar(tracks[0].get("audio_url") or tracks[0].get("audioUrl"), completa)
     if len(tracks) > 1:
-        baixar(tracks[1]["audio_url"], os.path.join(pasta, "completa2.mp3"))
+        baixar(tracks[1].get("audio_url") or tracks[1].get("audioUrl"),
+               os.path.join(pasta, "completa2.mp3"))
     previa = os.path.join(pasta, "previa.mp3")
     cortar_previa(completa, previa)
     estado = {"id": pid, "estado": "previa_pronta", "task": task,
@@ -169,39 +276,60 @@ def processar(pedido, pid=None):
     return estado
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     def _json(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def _ler_corpo(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(n) if n else b""
+        texto = raw.decode("utf-8", "replace")
+        print("WEBHOOK RECEBIDO", self.command, self.path,
+              "tipo", self.headers.get("Content-Type"), "corpo", texto[:2000].replace("\n", " | "), flush=True)
+        if not texto.strip():
+            return {}
+        try:
+            return json.loads(texto)
+        except Exception:
+            qs = urllib.parse.parse_qs(texto)
+            return {k: v[0] if len(v) == 1 else v for k, v in qs.items()}
     def do_POST(self):
-        n = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(n) if n else b"{}"
-        if self.path == "/pedido":
+        rota = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if rota in ("/pedido", "/webhook", "/gerar-previa", "/gerar_previa", "/previa"):
             try:
-                pedido = json.loads(raw)
-                # ZapData: variáveis podem vir em "variables"
-                v = pedido.get("variables") or {}
-                pedido = {**v, **{k: val for k, val in pedido.items() if k != "variables"}}
-                # telefone do lead pode vir aninhado (lead/contact) ou solto
-                for fonte in (pedido, pedido.get("lead") or {}, pedido.get("contact") or {}):
-                    for campo in ("telefone", "phone", "numero", "whatsapp", "telefone_br"):
-                        if fonte.get(campo):
-                            pedido.setdefault("telefone", fonte[campo]); break
+                dados = self._ler_corpo()
+                pedido = normalizar(dados, query)
+                tel = "".join(c for c in str(pedido.get("telefone") or pedido.get("phone") or "") if c.isdigit())
+                chave_dup = hashlib.sha256((tel + "|" + str(pedido.get("letra") or "")).encode()).hexdigest()
+                agora = time.time()
+                with _lock:
+                    ant = _recentes.get(chave_dup)
+                    if ant and agora - ant[0] < 600 and str(pedido.get("letra") or "").strip():
+                        base = f"https://{self.headers.get('Host')}"
+                        print("pedido duplicado ignorado", ant[1], flush=True)
+                        return self._json(200, {"id": ant[1], "estado": "duplicado",
+                            "previa_url": f"{base}/previa/{ant[1]}.mp3",
+                            "completa_url": f"{base}/completa/{ant[1]}.mp3"})
                 pedido["base_url"] = f"https://{self.headers.get('Host')}"
                 pid = uuid.uuid4().hex[:12]
+                with _lock:
+                    _recentes[chave_dup] = (agora, pid)
                 def fundo():
                     try: processar(pedido, pid)
                     except Exception as e: print("erro pedido", pid, e, flush=True)
                 threading.Thread(target=fundo, daemon=True).start()
-                base = f"https://{self.headers.get('Host')}"
+                base = pedido["base_url"]
                 self._json(200, {"id": pid, "estado": "gerando",
                                  "previa_url": f"{base}/previa/{pid}.mp3",
                                  "completa_url": f"{base}/completa/{pid}.mp3"})
             except Exception as e:
-                self._json(500, {"erro": str(e)})
-        elif self.path == "/teste-audio":
+                print("erro webhook", e, flush=True)
+                self._json(200, {"estado": "erro_dados", "erro": str(e)})
+        elif rota == "/teste-audio":
             try:
-                d = json.loads(raw)
+                d = self._ler_corpo()
                 tel = "".join(c for c in str(d.get("telefone", "")) if c.isdigit())
                 if len(tel) <= 11: tel = "55" + tel
                 iid, _ = descobrir_ids(d.get("conexao", "959275807"))
@@ -213,8 +341,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, resp)
             except Exception as e:
                 self._json(500, {"erro": str(e)})
-        elif self.path.startswith("/pago/"):
-            pid = self.path.split("/")[2]
+        elif rota.startswith("/pago/"):
+            self._ler_corpo()
+            pid = rota.split("/")[2]
             arq = os.path.join(PEDIDOS, pid, "pedido.json")
             if not os.path.exists(arq): return self._json(404, {"erro": "pedido não encontrado"})
             d = json.load(open(arq)); d["estado"] = "pago"
@@ -222,9 +351,14 @@ class Handler(BaseHTTPRequestHandler):
             base = f"https://{self.headers.get('Host')}"
             self._json(200, {"id": pid, "estado": "pago", "completa_url": f"{base}/completa/{pid}.mp3"})
         else:
+            self._ler_corpo()
+            print("rota desconhecida", rota, flush=True)
             self._json(404, {"erro": "rota desconhecida"})
     def do_GET(self):
-        if self.path.startswith("/mcp-tools"):
+        rota = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        if rota == "/":
+            return self._json(200, {"ponte": "no ar", "versao": "20-12-teste-leitura"})
+        if rota.startswith("/mcp-tools"):
             try:
                 ini = mcp("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                          "clientInfo": {"name": "ponte-musica", "version": "1.0"}})
@@ -232,12 +366,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"initialize": ini, "tools": tools})
             except Exception as e:
                 return self._json(500, {"erro": str(e)})
-        if self.path.startswith("/execucoes"):
+        if rota.startswith("/teste-leitura"):
+            try:
+                return self._json(200, teste_leitura())
+            except Exception as e:
+                return self._json(500, {"erro": str(e)})
+        if rota.startswith("/execucoes"):
             try:
                 return self._json(200, zap("GET", "/v1/executions?limit=5"))
             except Exception as e:
                 return self._json(500, {"erro": str(e)})
-        partes = self.path.strip("/").split("/")
+        partes = rota.strip("/").split("/")
         if len(partes) == 2 and partes[0] in ("previa", "completa"):
             pid = partes[1].replace(".mp3", "")
             if partes[0] == "completa":
@@ -257,7 +396,7 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "servir":
         porta = int(os.environ.get("PORT", sys.argv[2] if len(sys.argv) > 2 else 8765))
         print(f"Ponte ouvindo na porta {porta}", flush=True)
-        HTTPServer(("0.0.0.0", porta), Handler).serve_forever()
+        ThreadingHTTPServer(("0.0.0.0", porta), Handler).serve_forever()
     else:
         print(json.dumps(processar({
             "telefone": "simulado", "titulo": "Teste Ponte",
