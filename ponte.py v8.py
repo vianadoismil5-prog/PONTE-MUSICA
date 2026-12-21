@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""Ponte ZapData -> Kie.ai -> prévia 30s (refrão) / completa após Pix.
+Versão 19/12: aceita o mini-fluxo "GERAR PREVIA" -> fluxo extrator -> Webhook.
+Toda chamada que chega é registrada no log do Render ("WEBHOOK RECEBIDO"),
+mesmo se vier incompleta, para separar problema da ZapData de problema da ponte.
+Servidor: python3 ponte.py servir  -> POST /pedido {telefone, conexao, letra}
+"""
+import hashlib, json, os, re, subprocess, sys, threading, time, unicodedata, urllib.parse, urllib.request, uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from kie_music import generate, status
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+PEDIDOS = os.path.join(ROOT, "pedidos")
+os.makedirs(PEDIDOS, exist_ok=True)
+
+ZAP_BASE = "https://webhook.zapdata.co/functions/v1/public-api"
+_cache = {}
+_recentes = {}
+_lock = threading.Lock()
+
+def zap(metodo, rota, corpo=None):
+    chave = os.environ.get("ZAPDATA_API_KEY", "").strip()
+    if not chave:
+        raise RuntimeError("ZAPDATA_API_KEY não configurada no Render")
+    req = urllib.request.Request(ZAP_BASE + rota, method=metodo,
+        data=json.dumps(corpo).encode() if corpo is not None else None,
+        headers={"Authorization": f"Bearer {chave}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read() or b"{}")
+
+def _lista(resp):
+    if isinstance(resp, list): return resp
+    for k in ("data", "instances", "flows", "items", "results"):
+        if isinstance(resp.get(k), list): return resp[k]
+    return []
+
+def descobrir_ids(numero_conexao="959275807", nome_fluxo="ENTREGAR PREVIA"):
+    if "ids" in _cache: return _cache["ids"]
+    inst = _lista(zap("GET", "/v1/instances"))
+    fluxos = _lista(zap("GET", "/v1/flows"))
+    print("instancias:", json.dumps(inst)[:800], flush=True)
+    print("fluxos:", json.dumps(fluxos)[:800], flush=True)
+    iid = next((str(i.get("id")) for i in inst
+                if str(i.get("phone", "")).endswith(str(numero_conexao)[-4:])
+                or str(i.get("name", "")).lower() == "music studio"), None)
+    fluxo = next((f for f in fluxos
+                  if nome_fluxo.lower() in str(f.get("name", "")).lower()), None)
+    fid = str(fluxo.get("id")) if fluxo else None
+    if not iid and fluxo and fluxo.get("instance_ids"):
+        iid = str(fluxo["instance_ids"][0])
+    if not iid:
+        raise RuntimeError(f"instancia nao encontrada (fluxo={fid})")
+    # O fid (fluxo "ENTREGAR PREVIA" da rota antiga) NAO e usado em nenhum
+    # envio: a entrega vai por zapdata_send_message com o channel_id (iid).
+    # Exigir o fid derrubava a entrega em 21/12 (a API devolve flows=[]).
+    _cache["ids"] = (iid, fid)
+    return iid, fid
+
+MCP_URL = "https://webhook.zapdata.co/functions/v1/mcp"
+_mcp_id = [0]
+def mcp(metodo, params=None):
+    token = os.environ.get("ZAPDATA_MCP_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("ZAPDATA_MCP_TOKEN não configurado no Render")
+    _mcp_id[0] += 1
+    corpo = {"jsonrpc": "2.0", "id": _mcp_id[0], "method": metodo, "params": params or {}}
+    req = urllib.request.Request(MCP_URL, method="POST", data=json.dumps(corpo).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                 "Accept": "application/json, text/event-stream"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        texto = r.read().decode()
+    for linha in texto.splitlines():
+        if linha.startswith("data:"):
+            return json.loads(linha[5:].strip())
+    return json.loads(texto or "{}")
+
+def _enviar_audio(tel, conexao, url, texto):
+    iid, _fid = descobrir_ids(conexao or "959275807")
+    # Áudio de WhatsApp não carrega legenda: o texto que ia junto era
+    # engolido (visto em 21/12, prévia chegou sem o empurrão do Pix).
+    # Manda o áudio e, logo depois, o texto como mensagem separada.
+    resp = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
+        "phone": tel, "channel_id": iid, "type": "audio",
+        "media_url": url, "text": ""}})
+    if texto:
+        time.sleep(1)
+        resp_texto = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
+            "phone": tel, "channel_id": iid, "type": "text",
+            "text": texto}})
+        print("entrega texto mcp", tel, json.dumps(resp_texto)[:300], flush=True)
+    return resp
+
+def _valor_fmt(v):
+    try:
+        s = f"{float(v):,.2f}"
+        return s.replace(",", "X").replace(".", ",").replace("X", ".")
+    except Exception:
+        return str(v)
+
+def entregar_previa(pedido, pid, previa_url):
+    tel = "".join(c for c in str(pedido.get("telefone") or pedido.get("phone") or "") if c.isdigit())
+    if not tel:
+        print("sem telefone, prévia não disparada", pid, flush=True); return False
+    if len(tel) <= 11: tel = "55" + tel
+    texto = "Sua prévia chegou! 🎶 Ouça os 30 segundos da sua música:"
+    valor = pedido.get("valor")
+    chave = str(pedido.get("chave_pix") or "").strip()
+    fav = str(pedido.get("favorecido") or "").strip()
+    if valor and chave:
+        texto = ("Sua prévia chegou! 🎶 Ouça os 30 segundos da sua música.\n\n"
+                 f"Gostou? Pra receber a música COMPLETA é só fazer o Pix de R$ {_valor_fmt(valor)} "
+                 f"na chave {chave}" + (f" (favorecido {fav})" if fav else "") +
+                 " e mandar o comprovante aqui que eu te entrego na hora ❤️")
+    resp = _enviar_audio(tel, pedido.get("conexao", "959275807"), previa_url, texto)
+    print("entrega audio mcp", pid, tel, json.dumps(resp)[:500], flush=True)
+    return True
+
+def entregar_completa(d, pid):
+    """Envia a música completa (já gerada e guardada) após o Pix conferido."""
+    tel = "".join(c for c in str(d.get("telefone") or "") if c.isdigit())
+    if len(tel) <= 11: tel = "55" + tel
+    base = d.get("base_url") or "https://ponte-musica.onrender.com"
+    resp = _enviar_audio(tel, d.get("conexao", "959275807"),
+                         f"{base}/completa/{pid}.mp3",
+                         "Pagamento confirmado! 🎉 Essa é a sua música COMPLETA ❤️🎶 Obrigado pela confiança!")
+    print("entrega completa mcp", pid, tel, json.dumps(resp)[:400], flush=True)
+    pacote_up = str(d.get("pacote") or "").upper()
+    if ("DUAS" in pacote_up or "QUATRO" in pacote_up) and \
+            os.path.exists(os.path.join(PEDIDOS, pid, "completa2.mp3")):
+        resp2 = _enviar_audio(tel, d.get("conexao", "959275807"),
+                              f"{base}/completa2/{pid}.mp3",
+                              "E aqui a versão 2 da sua música 🎶")
+        print("entrega completa2 mcp", pid, tel, json.dumps(resp2)[:400], flush=True)
+    return True
+
+TESTE_FONE = "5521991100497"
+
+def _texto_mcp(resp):
+    try:
+        partes = resp["result"]["content"]
+        return "\n".join(p.get("text", "") for p in partes if isinstance(p, dict))
+    except Exception:
+        return json.dumps(resp, ensure_ascii=False)
+
+def teste_leitura():
+    """Teste SOMENTE LEITURA (20/12): a ponte consegue achar o contato pelo
+    telefone e ler a conversa dele via MCP? Fone fixo de teste, sem parametros."""
+    saida = {"fone_teste": TESTE_FONE}
+    r1 = mcp("tools/call", {"name": "zapdata_crm_contacts",
+                            "arguments": {"search": TESTE_FONE, "limit": 5}})
+    t1 = _texto_mcp(r1)
+    saida["crm_resposta"] = t1[:1200]
+    cid = None
+    try:
+        contatos = json.loads(t1).get("contatos", [])
+        iguais = [c for c in contatos if str(c.get("telefone", "")) == TESTE_FONE]
+        if iguais:
+            esc = next((c for c in iguais if c.get("conexao") == "Music Studio"), iguais[0])
+            cid = esc.get("contact_id")
+    except Exception as e:
+        saida["crm_parse_erro"] = str(e)
+    if not cid:
+        saida["veredito"] = "contato NAO encontrado pela busca"
+        return saida
+    saida["contact_id"] = cid
+    r2 = mcp("tools/call", {"name": "zapdata_conversation_get",
+                            "arguments": {"contact_id": cid, "limit": 50}})
+    t2 = _texto_mcp(r2)
+    up = t2.upper()
+    saida["conversa_caracteres"] = len(t2)
+    saida["conversa_resposta"] = t2[:2500]
+    saida["tem_ficha"] = ("PACOTE" in up and "ESTILO" in up)
+    saida["tem_letra"] = ("[INTRO]" in up or "[VERSO]" in up or "[REFR" in up)
+    saida["veredito"] = "leu a conversa do contato"
+    return saida
+
+def _mcp_json(resp):
+    try:
+        return json.loads(_texto_mcp(resp))
+    except Exception:
+        return {}
+
+def montar_da_conversa(pedido):
+    """Rota nova (20/12): o webhook chega so com o telefone; a ponte le a
+    conversa do cliente via MCP e monta a ficha (PACOTE/VALOR/ESTILO/VOZ/LETRA)
+    sem o bloco de IA da ZapData. Retorna True se montou."""
+    tel = "".join(c for c in str(pedido.get("telefone") or pedido.get("phone") or "") if c.isdigit())
+    if not tel:
+        return False
+    if len(tel) <= 11:
+        tel = "55" + tel
+    pedido["telefone"] = tel
+    r1 = mcp("tools/call", {"name": "zapdata_crm_contacts",
+                            "arguments": {"search": tel, "limit": 10}})
+    contatos = _mcp_json(r1).get("contatos", [])
+    iguais = [c for c in contatos if str(c.get("telefone", "")) == tel]
+    if not iguais:
+        print("montar_da_conversa: contato nao achado", tel, flush=True)
+        return False
+    nome_conexao = str(pedido.get("conexao") or "")
+    esc = next((c for c in iguais if nome_conexao and c.get("conexao") == nome_conexao),
+               iguais[0])
+    cid = esc.get("contact_id")
+    if not cid:
+        return False
+    msgs = []
+    offset = 0
+    while True:
+        r2 = mcp("tools/call", {"name": "zapdata_conversation_get",
+                                "arguments": {"contact_id": cid, "limit": 100, "offset": offset}})
+        lote = _mcp_json(r2).get("mensagens", [])
+        if not lote:
+            break
+        msgs.extend(lote)
+        if len(lote) < 100 or offset >= 600:
+            break
+        offset += len(lote)
+    print("montar_da_conversa: mensagens lidas", len(msgs), tel, flush=True)
+    textos = [str(m.get("texto") or "") for m in msgs
+              if m.get("tipo") == "text" and m.get("de") in ("atendente", "automacao")]
+    ficha = None
+    ficha_i = -1
+    for i, t in enumerate(textos):
+        up = t.upper()
+        if "PACOTE" in up and "ESTILO" in up:
+            ficha = t  # fica a ultima: o pedido mais recente
+            ficha_i = i
+    if not ficha:
+        print("montar_da_conversa: sem ficha na conversa", tel, flush=True)
+        return False
+    # Formato atual da ficha da atendente (21/12): "ESTILO MUSICAL: Sertanejo",
+    # "VOZ: Masculina", "FICHA - Carol". A letra NAO vem dentro da ficha:
+    # ela e uma mensagem separada da atendente, enviada antes da ficha.
+    def _linha(padrao, texto):
+        mm = re.search(padrao, texto, re.I | re.M)
+        return mm.group(1).strip().strip("*").strip() if mm else ""
+    estilo = (_linha(r"ESTILO\s+MUSICAL\s*:\s*(.+)", ficha)
+              or _linha(r"ESTILO\s*:\s*(.+)", ficha))
+    voz = _linha(r"VOZ\s*:\s*(.+)", ficha)
+    nome = _linha(r"FICHA\s*[—\-–]\s*(.+)", ficha)
+    if not estilo:
+        print("montar_da_conversa: ficha sem estilo", tel, flush=True)
+        return False
+    letra = ""
+    m = re.search(r"(?is)LETRA\s*:\s*(.+)$", ficha)
+    if m and len(m.group(1).strip()) >= 80:
+        letra = m.group(1).strip()
+    else:
+        # Regra dele (21/12): a letra que vale e a ULTIMA versao enviada
+        # antes da ficha. O cliente pode corrigir a letra varias vezes e
+        # so a ultima foi aprovada; escolher a "maior/mais completa" (como
+        # era) podia ressuscitar uma versao antiga ja corrigida.
+        for t in textos[:ficha_i]:
+            up = t.upper()
+            if "PACOTE" in up or "PAGAMENTO" in up or "COMPROVANTE" in up or "R$" in t:
+                continue
+            linhas = t.count("\n") + 1
+            if len(t) < 200 or linhas < 5:
+                continue
+            letra = t.strip()  # fica a ultima candidata: a versao aprovada
+    if not letra:
+        print("montar_da_conversa: sem letra na conversa", tel, flush=True)
+        return False
+    pedido["letra"] = letra
+    pedido["estilo"] = estilo
+    if voz:
+        pedido["voz"] = voz
+    if nome:
+        pedido["titulo"] = "Para " + nome
+    pacote_txt = _linha(r"Pacote\s*:\s*(.+)", ficha)
+    if pacote_txt:
+        pedido["pacote"] = pacote_txt
+    bruto = (_linha(r"Total\s*:\s*R\$\s*([\d\.,]+)", ficha)
+             or _linha(r"R\$\s*([\d\.,]+)", pacote_txt or ficha))
+    if bruto:
+        try:
+            pedido["valor"] = float(bruto.replace(".", "").replace(",", "."))
+        except Exception:
+            pass
+    chave_pix = _linha(r"Chave Pix\s*:\s*(.+)", ficha)
+    if chave_pix:
+        pedido["chave_pix"] = chave_pix
+    fav = _linha(r"Favorecido\s*:\s*(.+)", ficha)
+    if fav:
+        pedido["favorecido"] = fav
+    pedido["_contact_id"] = cid
+    pedido["_total_msgs"] = len(msgs)
+    if not pedido.get("conexao"):
+        pedido["conexao"] = esc.get("conexao") or "Music Studio"
+    print("montar_da_conversa: ficha montada", tel,
+          "| estilo", estilo, "| voz", voz or "?", "| letra chars", len(letra), flush=True)
+    return True
+
+def baixar(url, destino):
+    with urllib.request.urlopen(url, timeout=120) as r, open(destino, "wb") as f:
+        f.write(r.read())
+
+def cortar_previa(completa, previa, duracao=30):
+    try:
+        total = float(subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", completa]).decode().strip())
+    except Exception:
+        total = 120
+    inicio = max(0, min(total * 0.3, total - duracao))
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(inicio), "-t", str(duracao),
+                    "-i", completa, "-codec:a", "libmp3lame", "-q:a", "4", previa], check=True)
+
+# ---------- leitura flexível do que a ZapData manda ----------
+def _textos(obj, out=None):
+    out = [] if out is None else out
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values(): _textos(v, out)
+    elif isinstance(obj, list):
+        for v in obj: _textos(v, out)
+    return out
+
+def _achar_chave(obj, nomes):
+    """Procura telefone/ficha em qualquer nível do JSON recebido."""
+    achados = []
+    def anda(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if str(k).lower().replace("-", "_") in nomes and v not in (None, ""):
+                    achados.append(v)
+                anda(v)
+        elif isinstance(o, list):
+            for v in o: anda(v)
+    anda(obj)
+    return achados
+
+def normalizar(dados, query=None):
+    pedido = {}
+    if query:
+        pedido.update({k: v[0] if isinstance(v, list) and v else v for k, v in query.items()})
+    if isinstance(dados, dict):
+        pedido.update(dados)
+        # recipientes comuns da ZapData: variables / flow_variables / data / payload
+        for caixa in ("variables", "flow_variables", "data", "payload", "body"):
+            inner = dados.get(caixa)
+            if isinstance(inner, dict):
+                for k, v in inner.items():
+                    pedido.setdefault(k, v)
+        for caixa in ("lead", "contact", "contato", "cliente"):
+            inner = dados.get(caixa)
+            if isinstance(inner, dict):
+                for campo in ("telefone", "phone", "numero", "whatsapp", "telefone_br", "name", "nome"):
+                    if inner.get(campo):
+                        pedido.setdefault(campo, inner[campo])
+        ai = dados.get("ai")
+        if isinstance(ai, dict) and ai.get("response"):
+            pedido.setdefault("letra", ai["response"])
+        elif isinstance(ai, str):
+            pedido.setdefault("letra", ai)
+    # telefone pode estar aninhado em qualquer lugar
+    if not any(pedido.get(c) for c in ("telefone", "phone", "numero", "whatsapp")):
+        for cand in _achar_chave(dados, {"telefone", "phone", "numero", "whatsapp", "telefone_br", "phone_number"}):
+            if str(cand).strip():
+                pedido["telefone"] = cand; break
+    # a ficha (PACOTE:/LETRA:) pode vir em qualquer campo de texto
+    letra_atual = str(pedido.get("letra") or "")
+    if "PACOTE" not in letra_atual.upper() or "LETRA" not in letra_atual.upper():
+        for cand in _textos(dados):
+            up = cand.upper()
+            if "PACOTE" in up and "LETRA" in up and len(cand) > len(letra_atual):
+                pedido["letra"] = cand; break
+    if not pedido.get("letra"):
+        for cand in _achar_chave(dados, {"ai_response", "response", "resposta", "ficha", "lyrics", "letra"}):
+            if str(cand).strip():
+                pedido["letra"] = cand; break
+    return pedido
+
+def _campo(texto, nome):
+    m = re.search(r"(?i)(?:^|[\n\r|;•·>*-])\s*" + nome + r"\s*:\s*([^\n\r|;]+)", texto)
+    return m.group(1).strip().strip("*").strip() if m else None
+
+def _ficha(pedido):
+    texto = str(pedido.get("letra") or "").replace("```", "").strip()
+    print("pedido recebido chaves", list(pedido.keys()),
+          "letra_inicio", texto[:300].replace("\n", " | "),
+          "flow_variables", json.dumps(pedido.get("flow_variables"))[:800],
+          "contact", json.dumps(pedido.get("contact"))[:400], flush=True)
+    if not texto:
+        raise RuntimeError("letra vazia: ai.response nao veio, geracao cancelada")
+    m = re.search(r"(?is)LETRA\s*:\s*(.+)$", texto)
+    if m:
+        cabeca = texto[:m.start()]
+        for chave in ("pacote", "valor", "estilo", "voz"):
+            val = _campo(cabeca, chave)
+            if val: pedido[chave] = val
+        pedido["letra"] = m.group(1).strip().strip("*")
+    if not pedido.get("estilo"):
+        raise RuntimeError("ficha sem ESTILO, geracao cancelada: " + texto[:200])
+    if not pedido.get("letra"):
+        raise RuntimeError("ficha sem LETRA, geracao cancelada")
+    voz = str(pedido.get("voz", "")).lower() or texto.lower()
+    if "dueto" in voz:
+        pedido["estilo"] = str(pedido.get("estilo", "pop")) + ", dueto masculino e feminino, male and female duet vocals"
+        pedido["voz"] = "m"
+    elif "femin" in voz:
+        pedido["voz"] = "f"
+    else:
+        pedido["voz"] = "m"
+    return pedido
+
+def processar(pedido, pid=None):
+    pedido = _ficha(pedido)
+    pid = pid or uuid.uuid4().hex[:12]
+    pasta = os.path.join(PEDIDOS, pid); os.makedirs(pasta, exist_ok=True)
+    with open(os.path.join(pasta, "pedido.json"), "w") as f:
+        json.dump({**pedido, "id": pid, "estado": "gerando"}, f, ensure_ascii=False)
+    resp = generate(pedido.get("titulo", "Música Personalizada"), pedido["estilo"],
+                    pedido["letra"], pedido.get("voz", "m"))
+    print("kie generate", pid, json.dumps(resp)[:500], flush=True)
+    task = (resp.get("data") or {}).get("taskId")
+    if not task:
+        raise RuntimeError(f"Kie recusou: {resp.get('msg') or resp}")
+    tracks = []
+    for _ in range(60):
+        s = status(task); data = s.get("data") or {}
+        if data.get("state") == "success":
+            tracks = (data.get("response") or {}).get("data") or []
+            break
+        if data.get("state") in ("fail", "failed"):
+            raise RuntimeError(f"Kie falhou: {data.get('failMsg')}")
+        time.sleep(5)
+    else:
+        raise TimeoutError("Kie não concluiu em 5 min")
+    if not tracks:
+        raise RuntimeError("Kie concluiu sem faixas")
+    completa = os.path.join(pasta, "completa.mp3")
+    baixar(tracks[0].get("audio_url") or tracks[0].get("audioUrl"), completa)
+    if len(tracks) > 1:
+        baixar(tracks[1].get("audio_url") or tracks[1].get("audioUrl"),
+               os.path.join(pasta, "completa2.mp3"))
+    previa = os.path.join(pasta, "previa.mp3")
+    cortar_previa(completa, previa)
+    estado = {"id": pid, "estado": "previa_pronta", "task": task,
+              "duracao": tracks[0].get("duration"), "previa": previa, "completa": completa}
+    with open(os.path.join(pasta, "pedido.json"), "w") as f:
+        json.dump({**pedido, **estado}, f, ensure_ascii=False)
+    base = pedido.get("base_url") or "https://ponte-musica.onrender.com"
+    try:
+        entregar_previa(pedido, pid, f"{base}/previa/{pid}.mp3")
+    except Exception as e:
+        print("erro entrega", pid, e, flush=True)
+    # Registra o pedido como aguardando comprovante: a vigia (vigia_comprovantes)
+    # passa a ler a conversa e, se o Pix conferir (favorecido + valor),
+    # entrega a completa que ja ficou gerada e guardada.
+    try:
+        arq = os.path.join(pasta, "pedido.json")
+        d = json.load(open(arq))
+        if d.get("telefone") and d.get("valor"):
+            d.update({"estado": "aguardando_comprovante",
+                      "valor": d.get("valor"),
+                      "chave_pix": d.get("chave_pix"),
+                      "favorecido": d.get("favorecido"),
+                      "telefone": d.get("telefone"),
+                      "conexao": d.get("conexao"),
+                      "pacote": d.get("pacote"),
+                      "base_url": base,
+                      "msgs_base": d.get("_total_msgs") or 0,
+                      "previa_em": time.time(),
+                      "comprovantes_vistos": []})
+            json.dump(d, open(arq, "w"), ensure_ascii=False)
+            print("aguardando comprovante", pid, "valor", d.get("valor"), flush=True)
+    except Exception as e:
+        print("erro ao registrar aguardando", pid, e, flush=True)
+    return estado
+
+# ---------- vigia de comprovantes: prévia entregue -> Pix conferido -> completa ----------
+FAVORECIDO_PADRAO = "JORGE VINICIUS"
+
+def _norm_txt(s):
+    s = unicodedata.normalize("NFD", str(s or ""))
+    s = "".join(c for c in s if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", s.upper()).strip()
+
+def _valor_num(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v or "").strip().replace("R$", "").strip()
+    if not s:
+        return None
+    s = re.sub(r"[^0-9\.,]", "", s)
+    try:
+        if "," in s and "." in s:
+            s = s.replace(".", "").replace(",", ".")
+        elif "," in s:
+            s = s.replace(",", ".")
+        return float(s)
+    except Exception:
+        return None
+
+def _conversa_do_telefone(tel, conexao=""):
+    r1 = mcp("tools/call", {"name": "zapdata_crm_contacts",
+                            "arguments": {"search": tel, "limit": 10}})
+    contatos = _mcp_json(r1).get("contatos", [])
+    iguais = [c for c in contatos if str(c.get("telefone", "")) == tel]
+    if not iguais:
+        return None, []
+    esc = next((c for c in iguais if conexao and c.get("conexao") == conexao), iguais[0])
+    cid = esc.get("contact_id")
+    if not cid:
+        return None, []
+    msgs = []
+    offset = 0
+    while True:
+        r2 = mcp("tools/call", {"name": "zapdata_conversation_get",
+                                "arguments": {"contact_id": cid, "limit": 100, "offset": offset}})
+        lote = _mcp_json(r2).get("mensagens", [])
+        if not lote:
+            break
+        msgs.extend(lote)
+        if len(lote) < 100 or offset >= 600:
+            break
+        offset += len(lote)
+    return cid, msgs
+
+def _url_midia(obj):
+    """Acha a URL da mídia dentro de uma mensagem (formato varia)."""
+    achados = []
+    def anda(o):
+        if isinstance(o, dict):
+            for v in o.values():
+                anda(v)
+        elif isinstance(o, list):
+            for v in o:
+                anda(v)
+        elif isinstance(o, str) and o.startswith("http"):
+            achados.append(o)
+    anda(obj)
+    for u in achados:
+        lu = u.lower()
+        if any(x in lu for x in (".jpg", ".jpeg", ".png", ".webp", ".pdf",
+                                 "media", "storage", "supabase", "whatsapp")):
+            return u
+    return achados[0] if achados else None
+
+def _midia_candidata(msg):
+    """Mensagem do CLIENTE com mídia (foto do comprovante). Retorna
+    ("url", link) se o link já vier na mensagem, ("mid", message_id) se
+    precisar buscar o link via zapdata_message_media, ou None.
+    (Em 21/12 a vigia não achava foto nenhuma: a conversa NÃO traz o link
+    da mídia — o link vem da ferramenta zapdata_message_media.)"""
+    if not isinstance(msg, dict):
+        return None
+    if str(msg.get("de") or "") in ("atendente", "automacao"):
+        return None
+    tipo = str(msg.get("tipo") or "").lower()
+    if tipo in ("audio", "voice", "ptt", "video"):
+        return None
+    url = _url_midia(msg)
+    if url:
+        if url.lower().split("?")[0].endswith((".mp3", ".ogg", ".opus", ".m4a", ".wav", ".mp4")):
+            return None
+        return ("url", url)
+    if tipo in ("text", "texto", ""):
+        return None
+    mid = msg.get("message_id") or msg.get("id")
+    if mid:
+        return ("mid", str(mid))
+    return None
+
+def _link_da_midia(message_id):
+    resp = mcp("tools/call", {"name": "zapdata_message_media",
+                              "arguments": {"message_id": message_id}})
+    dados = _mcp_json(resp)
+    url = _url_midia(dados) or _url_midia(resp)
+    print("vigia: message_media", message_id, json.dumps(dados)[:300], flush=True)
+    return url
+
+def _baixar_midia(url):
+    tentativas = [{},
+                  {"Authorization": "Bearer " + os.environ.get("ZAPDATA_MCP_TOKEN", "")},
+                  {"Authorization": "Bearer " + os.environ.get("ZAPDATA_API_KEY", "")}]
+    ultimo = None
+    for headers in tentativas:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return r.read()
+        except Exception as e:
+            ultimo = e
+    raise RuntimeError(f"nao baixou a midia: {ultimo}")
+
+def ler_comprovante(img_bytes):
+    """Lê a foto do comprovante com IA de visão. Retorna dict ou None."""
+    chave = os.environ.get("OPENAI_API_KEY", "").strip()
+    if not chave:
+        return None
+    if img_bytes[:3] == b"\xff\xd8\xff":
+        mime = "image/jpeg"
+    elif img_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        mime = "image/png"
+    elif img_bytes[:4] == b"RIFF":
+        mime = "image/webp"
+    else:
+        mime = "image/jpeg"
+    import base64
+    data_url = f"data:{mime};base64," + base64.b64encode(img_bytes).decode()
+    corpo = {"model": os.environ.get("OPENAI_VISION_MODEL", "gpt-4o-mini"),
+             "response_format": {"type": "json_object"},
+             "messages": [{"role": "user", "content": [
+                 {"type": "text", "text":
+                  "Você está lendo um comprovante de Pix brasileiro. Extraia: "
+                  "favorecido (nome de quem RECEBEU o dinheiro), valor (número, ex.: 9.99) "
+                  "e data (texto como aparece). Se a imagem não for um comprovante de Pix "
+                  "ou estiver ilegível, marque legivel como false. Responda SOMENTE com um "
+                  "JSON assim: {\"favorecido\": \"...\", \"valor\": 0.0, \"data\": \"...\", \"legivel\": true}"},
+                 {"type": "image_url", "image_url": {"url": data_url}}]}]}
+    req = urllib.request.Request("https://api.openai.com/v1/chat/completions",
+        data=json.dumps(corpo).encode(), method="POST",
+        headers={"Authorization": f"Bearer {chave}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        resp = json.loads(r.read())
+    texto = resp["choices"][0]["message"]["content"].replace("```json", "").replace("```", "").strip()
+    return json.loads(texto)
+
+def _conferiu(d, leitura):
+    if not leitura or not leitura.get("legivel"):
+        return False, "comprovante ilegivel ou nao e Pix"
+    fav_esperado = _norm_txt(d.get("favorecido") or FAVORECIDO_PADRAO)
+    fav_lido = _norm_txt(leitura.get("favorecido"))
+    ok_fav = bool(fav_esperado) and (fav_esperado in fav_lido or fav_lido in fav_esperado)
+    if not ok_fav:
+        return False, f"favorecido lido '{fav_lido}' != esperado '{fav_esperado}'"
+    valor_esperado = _valor_num(d.get("valor"))
+    valor_lido = _valor_num(leitura.get("valor"))
+    if valor_lido is None or valor_esperado is None:
+        return False, "valor nao lido"
+    if valor_lido < valor_esperado - 0.01:
+        return False, f"valor lido {valor_lido} < esperado {valor_esperado}"
+    return True, "favorecido e valor conferem"
+
+def _vigiar_pedido(pid, pasta):
+    arq = os.path.join(pasta, "pedido.json")
+    d = json.load(open(arq))
+    if time.time() - float(d.get("previa_em") or 0) > 24 * 3600:
+        d["estado"] = "expirado_sem_comprovante"
+        json.dump(d, open(arq, "w"), ensure_ascii=False)
+        print("vigia:", pid, "expirou sem comprovante", flush=True)
+        return
+    tel = "".join(c for c in str(d.get("telefone") or "") if c.isdigit())
+    _cid, msgs = _conversa_do_telefone(tel, str(d.get("conexao") or ""))
+    if not msgs:
+        return
+    base = int(d.get("msgs_base") or 0)
+    novas = msgs[base:] if len(msgs) > base else msgs
+    vistos = set(d.get("comprovantes_vistos") or [])
+    for msg in novas:
+        cand = _midia_candidata(msg)
+        if not cand:
+            continue
+        fonte, ref = cand
+        marca = hashlib.sha256(ref.encode()).hexdigest()[:16]
+        if marca in vistos:
+            continue
+        if not os.environ.get("OPENAI_API_KEY", "").strip():
+            print("vigia:", pid, "comprovante chegou, mas falta OPENAI_API_KEY no Render", flush=True)
+            return
+        vistos.add(marca)
+        d["comprovantes_vistos"] = sorted(vistos)
+        json.dump(d, open(arq, "w"), ensure_ascii=False)
+        try:
+            url = ref if fonte == "url" else _link_da_midia(ref)
+            if not url:
+                print("vigia:", pid, "midia sem link (message_id", ref, ")", flush=True)
+                continue
+            if url.lower().split("?")[0].endswith(".pdf"):
+                print("vigia:", pid, "comprovante em PDF nao suportado; conferir a mao", flush=True)
+                continue
+            img = _baixar_midia(url)
+            leitura = ler_comprovante(img)
+        except Exception as e:
+            print("vigia:", pid, "erro lendo comprovante:", e, flush=True)
+            continue
+        ok, motivo = _conferiu(d, leitura)
+        print("vigia:", pid, "comprovante lido:", json.dumps(leitura, ensure_ascii=False)[:300],
+              "| conferiu:", ok, "|", motivo, flush=True)
+        if not ok:
+            _avisar_nao_conferiu(d, leitura)
+            continue
+        if not os.path.exists(os.path.join(pasta, "completa.mp3")):
+            d["estado"] = "pago_sem_arquivo"
+            json.dump(d, open(arq, "w"), ensure_ascii=False)
+            print("vigia:", pid, "Pix conferiu, mas a completa sumiu do disco!", flush=True)
+            return
+        d["estado"] = "pago"
+        json.dump(d, open(arq, "w"), ensure_ascii=False)
+        entregar_completa(d, pid)
+        d = json.load(open(arq))
+        d["completa_entregue"] = True
+        d["entregue_em"] = time.time()
+        json.dump(d, open(arq, "w"), ensure_ascii=False)
+        print("vigia:", pid, "COMPLETA ENTREGUE", flush=True)
+        return
+
+def _avisar_nao_conferiu(d, leitura):
+    """Decisão dele (21/12): quando o comprovante NÃO confere, a PONTE avisa
+    o cliente na conversa com o motivo real — sem isso, a atendente já disse
+    'em produção' e o cliente fica achando que o Pix falso passou."""
+    tel = "".join(c for c in str(d.get("telefone") or "") if c.isdigit())
+    if len(tel) <= 11:
+        tel = "55" + tel
+    fav_lido = str(leitura.get("favorecido") or "").strip()
+    fav_esp = str(d.get("favorecido") or FAVORECIDO_PADRAO).strip()
+    try:
+        v_lido = float(leitura.get("valor")) if leitura.get("valor") is not None else None
+    except Exception:
+        v_lido = None
+    try:
+        v_esp = float(d.get("valor")) if d.get("valor") is not None else None
+    except Exception:
+        v_esp = None
+    if not leitura.get("legivel", True):
+        texto = ("Oi! Recebi a foto do comprovante, mas ela ficou difícil de ler daqui 😅 "
+                 "Me manda de novo, bem nítida, mostrando o valor e o nome de quem recebeu? "
+                 "Aí eu confirmo e já te entrego sua música ❤️🎶")
+    elif fav_lido and fav_esp and not (
+            _norm_txt(fav_esp) in _norm_txt(fav_lido)
+            or _norm_txt(fav_lido) in _norm_txt(fav_esp)):
+        texto = (f"Conferi aqui e ainda não consegui confirmar esse pagamento ❤️ "
+                 f"No comprovante que você mandou, quem recebeu aparece como {fav_lido}, "
+                 f"e o nosso favorecido é {fav_esp}. Dá uma olhadinha e me manda o comprovante "
+                 f"do Pix pra nossa chave que eu te entrego na hora 🎶")
+    elif v_esp is not None and (v_lido is None or v_lido < v_esp - 0.01):
+        if v_lido is None:
+            texto = ("Conferi aqui e não consegui identificar o valor nesse comprovante ❤️ "
+                     "Me manda a foto de novo, mostrando bem o valor e o nome de quem recebeu, "
+                     "que eu confirmo e já te entrego 🎶")
+        else:
+            falta = v_esp - v_lido
+            texto = (f"Conferi aqui ❤️ No comprovante o valor aparece como R$ {_valor_fmt(v_lido)}, "
+                     f"e o do seu pedido é R$ {_valor_fmt(v_esp)} — ficou faltando R$ {_valor_fmt(falta)}. "
+                     f"Faz o Pix do restante e me manda o comprovante que eu já te entrego sua música completa 🎶")
+    else:
+        texto = ("Conferi aqui e ainda não consegui confirmar esse pagamento com esse comprovante ❤️ "
+                 "Confere se é o comprovante desse pedido e me manda de novo? 🎶")
+    iid, _fid = descobrir_ids(d.get("conexao") or "959275807")
+    resp = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
+        "phone": tel, "channel_id": iid, "type": "text", "text": texto}})
+    print("vigia: aviso de nao conferencia", tel, json.dumps(resp)[:250], flush=True)
+
+def vigia_comprovantes():
+    print("vigia de comprovantes ativa | visao:",
+          "sim" if os.environ.get("OPENAI_API_KEY", "").strip() else "NAO (falta OPENAI_API_KEY)",
+          flush=True)
+    ultimo_ping = 0.0
+    while True:
+        try:
+            agora = time.time()
+            if agora - ultimo_ping > 540:  # auto-ping: a ponte se mantem acordada
+                ultimo_ping = agora
+                try:
+                    urllib.request.urlopen(
+                        os.environ.get("PONTE_URL", "https://ponte-musica.onrender.com/"),
+                        timeout=30).read()
+                except Exception:
+                    pass
+            if os.path.isdir(PEDIDOS):
+                for nome in sorted(os.listdir(PEDIDOS)):
+                    pasta = os.path.join(PEDIDOS, nome)
+                    arq = os.path.join(pasta, "pedido.json")
+                    if not os.path.exists(arq):
+                        continue
+                    try:
+                        d = json.load(open(arq))
+                    except Exception:
+                        continue
+                    if d.get("estado") == "aguardando_comprovante":
+                        try:
+                            _vigiar_pedido(nome, pasta)
+                        except Exception as e:
+                            print("vigia: erro no pedido", nome, e, flush=True)
+        except Exception as e:
+            print("vigia: erro no ciclo", e, flush=True)
+        time.sleep(60)
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def _json(self, code, obj):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def _ler_corpo(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(n) if n else b""
+        texto = raw.decode("utf-8", "replace")
+        print("WEBHOOK RECEBIDO", self.command, self.path,
+              "tipo", self.headers.get("Content-Type"), "corpo", texto[:2000].replace("\n", " | "), flush=True)
+        if not texto.strip():
+            return {}
+        try:
+            return json.loads(texto)
+        except Exception:
+            qs = urllib.parse.parse_qs(texto)
+            return {k: v[0] if len(v) == 1 else v for k, v in qs.items()}
+    def do_POST(self):
+        rota = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        if rota in ("/pedido", "/webhook", "/gerar-previa", "/gerar_previa", "/previa"):
+            try:
+                dados = self._ler_corpo()
+                pedido = normalizar(dados, query)
+                letra_up = str(pedido.get("letra") or "").upper()
+                if "PACOTE" not in letra_up or "LETRA" not in letra_up:
+                    # rota nova: webhook so com telefone -> ponte le a conversa
+                    try:
+                        if not montar_da_conversa(pedido):
+                            return self._json(200, {"estado": "sem_ficha_na_conversa"})
+                    except Exception as e:
+                        print("erro montar_da_conversa", e, flush=True)
+                        return self._json(200, {"estado": "erro_leitura_conversa", "erro": str(e)})
+                tel = "".join(c for c in str(pedido.get("telefone") or pedido.get("phone") or "") if c.isdigit())
+                chave_dup = hashlib.sha256((tel + "|" + str(pedido.get("letra") or "")).encode()).hexdigest()
+                agora = time.time()
+                with _lock:
+                    ant = _recentes.get(chave_dup)
+                    if ant and agora - ant[0] < 600 and str(pedido.get("letra") or "").strip():
+                        base = f"https://{self.headers.get('Host')}"
+                        print("pedido duplicado ignorado", ant[1], flush=True)
+                        return self._json(200, {"id": ant[1], "estado": "duplicado",
+                            "previa_url": f"{base}/previa/{ant[1]}.mp3",
+                            "completa_url": f"{base}/completa/{ant[1]}.mp3"})
+                pedido["base_url"] = f"https://{self.headers.get('Host')}"
+                pid = uuid.uuid4().hex[:12]
+                with _lock:
+                    _recentes[chave_dup] = (agora, pid)
+                def fundo():
+                    try: processar(pedido, pid)
+                    except Exception as e: print("erro pedido", pid, e, flush=True)
+                threading.Thread(target=fundo, daemon=True).start()
+                base = pedido["base_url"]
+                self._json(200, {"id": pid, "estado": "gerando",
+                                 "previa_url": f"{base}/previa/{pid}.mp3",
+                                 "completa_url": f"{base}/completa/{pid}.mp3"})
+            except Exception as e:
+                print("erro webhook", e, flush=True)
+                self._json(200, {"estado": "erro_dados", "erro": str(e)})
+        elif rota == "/teste-audio":
+            try:
+                d = self._ler_corpo()
+                tel = "".join(c for c in str(d.get("telefone", "")) if c.isdigit())
+                if len(tel) <= 11: tel = "55" + tel
+                iid, _ = descobrir_ids(d.get("conexao", "959275807"))
+                resp = mcp("tools/call", {"name": "zapdata_send_message", "arguments": {
+                    "phone": tel, "channel_id": iid, "type": "audio",
+                    "media_url": d["url"],
+                    "text": "Sua prévia chegou! 🎶 Ouça os 30 segundos da sua música:"}})
+                print("teste audio mcp", tel, json.dumps(resp)[:500], flush=True)
+                self._json(200, resp)
+            except Exception as e:
+                self._json(500, {"erro": str(e)})
+        elif rota.startswith("/pago/"):
+            self._ler_corpo()
+            pid = rota.split("/")[2]
+            arq = os.path.join(PEDIDOS, pid, "pedido.json")
+            if not os.path.exists(arq): return self._json(404, {"erro": "pedido não encontrado"})
+            d = json.load(open(arq)); d["estado"] = "pago"
+            json.dump(d, open(arq, "w"), ensure_ascii=False)
+            base = f"https://{self.headers.get('Host')}"
+            self._json(200, {"id": pid, "estado": "pago", "completa_url": f"{base}/completa/{pid}.mp3"})
+        else:
+            self._ler_corpo()
+            print("rota desconhecida", rota, flush=True)
+            self._json(404, {"erro": "rota desconhecida"})
+    def do_GET(self):
+        rota = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+        if rota == "/":
+            return self._json(200, {"ponte": "no ar", "versao": "21-12-rota-nova-8"})
+        if rota.startswith("/mcp-tools"):
+            try:
+                ini = mcp("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                         "clientInfo": {"name": "ponte-musica", "version": "1.0"}})
+                tools = mcp("tools/list")
+                return self._json(200, {"initialize": ini, "tools": tools})
+            except Exception as e:
+                return self._json(500, {"erro": str(e)})
+        if rota.startswith("/teste-leitura"):
+            try:
+                return self._json(200, teste_leitura())
+            except Exception as e:
+                return self._json(500, {"erro": str(e)})
+        if rota.startswith("/execucoes"):
+            try:
+                return self._json(200, zap("GET", "/v1/executions?limit=5"))
+            except Exception as e:
+                return self._json(500, {"erro": str(e)})
+        partes = rota.strip("/").split("/")
+        if len(partes) == 2 and partes[0] in ("previa", "completa", "completa2"):
+            pid = partes[1].replace(".mp3", "")
+            if partes[0] in ("completa", "completa2"):
+                arq = os.path.join(PEDIDOS, pid, "pedido.json")
+                if not os.path.exists(arq) or json.load(open(arq)).get("estado") != "pago":
+                    return self._json(403, {"erro": "completa só após pagamento"})
+            caminho = os.path.join(PEDIDOS, pid, partes[0] + ".mp3")
+            if os.path.exists(caminho):
+                dados = open(caminho, "rb").read()
+                self.send_response(200); self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(dados))); self.end_headers()
+                self.wfile.write(dados); return
+        self._json(404, {"erro": "não encontrado"})
+    def log_message(self, *a): pass
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "servir":
+        porta = int(os.environ.get("PORT", sys.argv[2] if len(sys.argv) > 2 else 8765))
+        class Servidor(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+        servidor = Servidor(("0.0.0.0", porta), Handler)
+        print(f"Ponte ouvindo na porta {servidor.server_address[1]}", flush=True)
+        threading.Thread(target=vigia_comprovantes, daemon=True).start()
+        servidor.serve_forever()
+    else:
+        print(json.dumps(processar({
+            "telefone": "simulado", "titulo": "Teste Ponte",
+            "estilo": "Arrocha, Brazilian romantic arrocha, male vocal", "voz": "m",
+            "letra": "[Verso]\nHoje eu quero te dizer\nQue meu coração é seu\n[Refrão]\nFica comigo, meu amor\nFica comigo, por favor"}), ensure_ascii=False))
