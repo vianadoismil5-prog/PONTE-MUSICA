@@ -36,54 +36,155 @@ def _lista(resp):
         if isinstance(resp.get(k), list): return resp[k]
     return []
 
+def _digitos(s):
+    return "".join(c for c in str(s or "") if c.isdigit())
+
+def _numero_no_nome(nome):
+    """Numero completo embutido no nome da instancia (ex.:
+    'zernio-5521998155315' -> '5521998155315'). None se o nome nao
+    carrega um numero de 12-13 digitos."""
+    d = _digitos(nome)
+    return d if len(d) >= 12 else None
+
+def _fone_confere(fone, digitos):
+    """Confere o telefone da instancia contra os digitos da conexao.
+    A API devolve o telefone MASCARADO ('5521****5315'): compara os
+    digitos visiveis (prefixo e o final). Sem mascara, compara o
+    numero inteiro (assinante + DDI/DDD quando houver)."""
+    bruto = str(fone or "")
+    if "*" in bruto:
+        partes = bruto.split("*")
+        prefixo = _digitos(partes[0])
+        sufixo = _digitos(partes[-1])
+        if not prefixo and not sufixo:
+            return False
+        if prefixo and len(digitos) >= 12 and not digitos.startswith(prefixo):
+            return False
+        if sufixo and not digitos.endswith(sufixo):
+            return False
+        return True
+    d = _digitos(bruto)
+    if len(d) < 9 or len(digitos) < 9:
+        return False
+    if d[-9:] != digitos[-9:]:
+        return False
+    return len(d) < 12 or len(digitos) < 12 or d[:4] == digitos[:4]
+
+def _instancia_confere(inst, digitos):
+    """TRAVA DURA (v45): True se o numero IDENTIFICAVEL da instancia
+    (embutido no nome ou visivel no telefone mascarado) e o da
+    conexao; False se e identificavelmente OUTRO numero; None se a
+    instancia nao expoe numero nenhum."""
+    num = _numero_no_nome(inst.get("name", ""))
+    if num:
+        if num[-9:] != digitos[-9:]:
+            return False
+        if len(digitos) >= 12 and num[:4] != digitos[:4]:
+            return False
+        return True
+    bruto = str(inst.get("phone", "") or "")
+    if "*" in bruto:
+        partes = bruto.split("*")
+        prefixo = _digitos(partes[0])
+        sufixo = _digitos(partes[-1])
+        if sufixo and sufixo != digitos[-4:]:
+            return False
+        if prefixo and len(digitos) >= 12 and not digitos.startswith(prefixo):
+            return False
+        if sufixo or prefixo:
+            return True
+    return None
+
 def descobrir_ids(numero_conexao="998155315", nome_fluxo="AVISO COMPROVANTE"):
     if "ids" in _cache: return _cache["ids"]
     inst = _lista(zap("GET", "/v1/instances"))
     fluxos = _lista(zap("GET", "/v1/flows"))
     print("instancias:", json.dumps(inst)[:800], flush=True)
     print("fluxos:", json.dumps(fluxos)[:800], flush=True)
-    # v43: a conta GEMEA VAZIA tambem se chama "Music Studio MS" — a regra
-    # antiga casava pelo nome exato (ou pelos 4 ultimos digitos do numero)
-    # e, quando a gemea vinha primeiro na lista, TODOS os envios iam pra
-    # instancia vazia e a ZapData recusava com "sem conversa aberta com
-    # este numero". A conta real e "Music Studio MS (API Oficial)",
-    # telefone 5521998155315, WABA 1005854838949504.
+    # v45 (D10, PROVADO no log do Render de 27/12 17:32): a ZapData
+    # devolve as instancias com nome "zernio-<numero completo>" e
+    # telefone MASCARADO ("5521****5315"). As regras da v43/v44
+    # (telefone inteiro casando no fim do phone; nome comecando com
+    # "music studio ms (api oficial") nao casavam com NADA disso, e a
+    # reserva pegava o PRIMEIRO fluxo contendo "AVISO COMPROVANTE" —
+    # o "(Copia)" do W Santo, que aparece antes na lista — resolvendo
+    # TODOS os envios pra instancia 93d8aa61-53ba-4ac5-92b8-cd5aa68e6aaa
+    # (numero 5521977192347, do W Santo). Os clientes dele nao tem
+    # conversa aberta naquela instancia: dai a recusa "sem conversa
+    # aberta com este numero" em 100% dos envios. A instancia DELE e a
+    # 0e8de84f-bc63-4305-99b3-487178d9f315 ("zernio-5521998155315").
     # Nova ordem de resolucao:
-    # (a) instancia cujo telefone termina com o numero COMPLETO
-    #     (998155315, nao so os 4 ultimos digitos);
-    # (b) senao, instancia cujo nome comeca com "music studio ms (api
-    #     oficial";
-    # (c) senao, a reserva de sempre: instance_ids do fluxo;
-    # (d) o nome exato "music studio ms" sozinho NUNCA casa (e a gemea).
-    sufixo = "".join(c for c in str(numero_conexao) if c.isdigit())
+    # (1) nome da instancia contem o numero COMPLETO da conexao;
+    # (2) nome contem o numero sem o DDI / so o assinante;
+    # (3) telefone (mascarado) confere nos digitos visiveis;
+    # (4) reserva: SO o fluxo da propria ponte ("AVISO COMPROVANTE
+    #     vinicius"), nunca o primeiro fluxo da lista por posicao;
+    # (5) TRAVA DURA: instancia resolvida com numero identificavel
+    #     DIFERENTE do da conexao -> NAO envia; vira erro elegivel
+    #     (o pedido tenta de novo no proximo ciclo).
+    digitos = _digitos(numero_conexao)
+    if len(digitos) < 9:
+        # Chamadores antigos passam o NOME da conexao ("Music Studio
+        # MS"); esta ponte serve uma conexao so, a do numero abaixo.
+        digitos = "5521998155315"
+    elif len(digitos) == 9:
+        digitos = "5521" + digitos  # so o assinante: DDI+DDD da conexao
+    elif len(digitos) == 11:
+        digitos = "55" + digitos    # sem o DDI
     iid = None
     via = None
-    if len(sufixo) >= 9:
-        iid = next((str(i.get("id")) for i in inst
-                    if str(i.get("phone", "")).endswith(sufixo)), None)
-        via = "telefone" if iid else None
+    # (1) numero completo dentro do nome da instancia
+    iid = next((str(i.get("id")) for i in inst
+                if digitos in _digitos(i.get("name", ""))), None)
+    via = "nome_numero" if iid else None
+    # (2) numero sem o DDI / so o assinante dentro do nome
+    if not iid:
+        for forma in (digitos[2:], digitos[-9:]):
+            iid = next((str(i.get("id")) for i in inst
+                        if forma and forma in _digitos(i.get("name", ""))), None)
+            if iid:
+                via = "nome_sem_ddi"
+                break
+    # (3) telefone mascarado confere nos digitos visiveis
     if not iid:
         iid = next((str(i.get("id")) for i in inst
-                    if str(i.get("name", "")).lower().startswith(
-                        "music studio ms (api oficial")), None)
-        via = "nome_oficial" if iid else None
-    fluxo = next((f for f in fluxos
+                    if _fone_confere(i.get("phone", ""), digitos)), None)
+        via = "fone_mascarado" if iid else None
+    # Fluxo da propria ponte: "AVISO COMPROVANTE vinicius" (o "(Copia)"
+    # e do W Santo e NUNCA pode ser escolhido, nem por posicao).
+    def _norm(s):
+        return "".join(c for c in unicodedata.normalize(
+            "NFKD", str(s or "").lower()) if not unicodedata.combining(c))
+    fluxo_proprio = next((f for f in fluxos
+                          if "aviso comprovante" in _norm(f.get("name", ""))
+                          and "vinicius" in _norm(f.get("name", ""))
+                          and "copia" not in _norm(f.get("name", ""))), None)
+    fluxo = fluxo_proprio or next((f for f in fluxos
                   if nome_fluxo.lower() in str(f.get("name", "")).lower()), None)
     fid = str(fluxo.get("id")) if fluxo else None
-    if not iid and fluxo and fluxo.get("instance_ids"):
-        iid = str(fluxo["instance_ids"][0])
-        via = "fluxo"
+    # (4) reserva: instance_ids SOMENTE do fluxo da propria ponte
+    if not iid and fluxo_proprio and fluxo_proprio.get("instance_ids"):
+        iid = str(fluxo_proprio["instance_ids"][0])
+        via = "fluxo_proprio"
     if not iid:
         raise RuntimeError(f"instancia nao encontrada (fluxo={fid})")
-    # O fid (fluxo "ENTREGAR PREVIA" da rota antiga) NAO e usado em nenhum
-    # envio: a entrega vai por zapdata_send_message com o channel_id (iid).
-    # Exigir o fid derrubava a entrega em 21/12 (a API devolve flows=[]).
-    # v43: so cacheia quando a resolucao veio de (a) ou (b) — a reserva do
-    # fluxo (c) pode apontar pra gemea vazia e nao pode ficar grudada.
-    if via in ("telefone", "nome_oficial"):
+    # (5) TRAVA DURA: a instancia resolvida e de OUTRO numero?
+    alvo = next((i for i in inst if str(i.get("id")) == iid), None)
+    if alvo is not None and _instancia_confere(alvo, digitos) is False:
+        print("instancia nao confere com a conexao:", iid,
+              "nome=", alvo.get("name"), "phone=", alvo.get("phone"),
+              "esperado=", digitos, flush=True)
+        raise RuntimeError(f"instancia nao confere com a conexao ({iid})")
+    # O fid NAO e usado em nenhum envio: a entrega vai por
+    # zapdata_send_message com o channel_id (iid). Exigir o fid
+    # derrubava a entrega em 21/12 (a API devolve flows=[]).
+    # v45: so cacheia resolucao das regras 1-3 ou da 4 ja validada
+    # pela trava — resolucao duvidosa nunca fica grudada no processo.
+    if via in ("nome_numero", "nome_sem_ddi", "fone_mascarado", "fluxo_proprio"):
         _cache["ids"] = (iid, fid)
     print("instancia resolvida via", via, "->", iid, flush=True)
     return iid, fid
+
 
 # ---------- medidor de cota do MCP (v17, pedido dele) ----------
 # A ZapData nao mostra a cota restante: o unico aviso dela e o erro
@@ -3856,7 +3957,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         rota = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         if rota == "/":
-            return self._json(200, {"ponte": "no ar", "versao": "27-12-v44-vigia-pago"})
+            return self._json(200, {"ponte": "no ar", "versao": "27-12-v45-instancia-certa"})
         if rota == "/pedido-do-telefone":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             tel = (q.get("tel") or [""])[0]
