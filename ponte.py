@@ -3852,9 +3852,12 @@ class Handler(BaseHTTPRequestHandler):
                 cid_hook = cont.get("id") or cont.get("contact_id")
             cid_hook = cid_hook or dados.get("_contact_id") or dados.get("contact_id")
             print("webhook-pagamento: aviso recebido", tel, flush=True)
-            if tel:
-                threading.Thread(target=_webhook_pagamento_thread,
-                                 args=(tel, cid_hook), daemon=True).start()
+            # v47: endpoint PASSIVO — so registra o aviso que o fluxo
+            # mandou. Nenhum seguimento nasce daqui: sem thread, sem
+            # leitura de conversa, sem forcar vigia, sem criar pedido.
+            # Quem decide e dispara e o Agente A, via POST /pedido +
+            # POST /pago/{pid}. (_webhook_pagamento_thread segue no
+            # arquivo, sem nenhum chamador.)
             return self._json(200, {"ok": True, "via": "webhook-pagamento"})
         if rota in ("/pedido", "/webhook", "/gerar-previa", "/gerar_previa", "/previa"):
             try:
@@ -3948,6 +3951,15 @@ class Handler(BaseHTTPRequestHandler):
             d = json.load(open(arq)); d["estado"] = "pago"
             d["pago_pendente_geracao"] = True
             json.dump(d, open(arq, "w"), ensure_ascii=False)
+            # v47: sem vigia periodica — quem dispara a geracao+entrega
+            # e ESTA requisicao, numa thread propria disparada por ela
+            # (nunca por varredura). E a mesma visita que a vigia fazia:
+            # _vigiar_pedido (com a trava por pedido da v37) ve a flag
+            # pago_pendente_geracao e chama _gerar_e_entregar_direto.
+            # A resposta da rota nao muda.
+            threading.Thread(target=_vigiar_pedido,
+                             args=(pid, os.path.join(PEDIDOS, pid)),
+                             daemon=True).start()
             base = f"https://{self.headers.get('Host')}"
             self._json(200, {"id": pid, "estado": "pago", "completa_url": f"{base}/completa/{pid}.mp3"})
         else:
@@ -3957,7 +3969,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         rota = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         if rota == "/":
-            return self._json(200, {"ponte": "no ar", "versao": "27-12-v45-instancia-certa"})
+            return self._json(200, {"ponte": "no ar", "versao": "28-12-v47-sem-vigia"})
         if rota == "/pedido-do-telefone":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             tel = (q.get("tel") or [""])[0]
@@ -4072,7 +4084,15 @@ if __name__ == "__main__":
             allow_reuse_address = True
         servidor = Servidor(("0.0.0.0", porta), Handler)
         print(f"Ponte ouvindo na porta {servidor.server_address[1]}", flush=True)
-        threading.Thread(target=vigia_comprovantes, daemon=True).start()
+        # v47 (ordem do Vinicius, 28/12): SEM vigia periodica. A thread
+        # vigia_comprovantes NAO e iniciada — com ela morrem juntos a
+        # varredura de pedidos, a reavaliacao de comprovante em loop, o
+        # cacador e a descoberta. A ponte vira so maos do Agente A:
+        # gera e entrega apenas quando uma requisicao manda
+        # (POST /pedido, POST /pago/{pid}, /fazer-video, /video-manual).
+        # As funcoes _vigiar_* seguem no arquivo porque os endpoints
+        # as disparam pontualmente.
+        print("v47: vigia periodica DESLIGADA (ponte so sob demanda)", flush=True)
         servidor.serve_forever()
     else:
         print(json.dumps(processar({
